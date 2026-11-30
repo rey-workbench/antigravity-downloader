@@ -116,8 +116,8 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y ca-certificates curl tar python3 gzip sha256sum desktop-file-utils xdg-utils aria2 \
-      || apt-get install -y ca-certificates curl tar python3 gzip sha256sum desktop-file-utils xdg-utils \
+    apt-get install -y ca-certificates curl tar python3 gzip coreutils desktop-file-utils xdg-utils aria2 \
+      || apt-get install -y ca-certificates curl tar python3 gzip coreutils desktop-file-utils xdg-utils \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y curl tar python3 gzip coreutils-single coreutils desktop-file-utils xdg-utils aria2 \
