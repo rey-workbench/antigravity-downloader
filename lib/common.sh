@@ -78,7 +78,7 @@ require_root_or_reexec() {
 # Only accept tarball URLs from Google's official Antigravity hosts.
 is_official_url() {
   case "$1" in
-    https://antigravity.google/*|https://*.antigravity.google/*) return 0 ;;
+    https://antigravity.google/*|https://*.antigravity.google/*|https://storage.googleapis.com/antigravity-public/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -228,7 +228,10 @@ for section in sections:
 
 if not url:
     sys.exit(f'Could not find official {label} tarball for {platform} on official Google download page')
-if not (url.startswith('https://antigravity.google/') or '.antigravity.google/' in url):
+if not (
+    url.startswith(('https://antigravity.google/', 'https://storage.googleapis.com/antigravity-public/'))
+    or re.match(r'^https://[^/]+\.antigravity\.google/', url)
+):
     sys.exit(f'Refusing non-official {label} download URL: {url}')
 
 print(version_from_url(url), url)
