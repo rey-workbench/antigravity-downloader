@@ -31,7 +31,6 @@ DO_UNINSTALL=0
 DO_STATUS=0
 DO_PRINT_DOWNLOADS=0
 FORCE=0
-YES=0
 
 is_product_selected() {
   case "$1" in
@@ -101,7 +100,7 @@ while [ $# -gt 0 ]; do
     --status) DO_STATUS=1 ;;
     --print-downloads) DO_PRINT_DOWNLOADS=1 ;;
     --uninstall) DO_UNINSTALL=1 ;;
-    -y|--yes) YES=1 ;;
+    -y|--yes) ;;
     -h|--help) usage; exit 0 ;;
     *) err "Unknown option: $1" ;;
   esac
@@ -116,25 +115,25 @@ install_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y ca-certificates curl tar python3 gzip coreutils desktop-file-utils xdg-utils aria2 \
-      || apt-get install -y ca-certificates curl tar python3 gzip coreutils desktop-file-utils xdg-utils \
+    apt-get install -y ca-certificates curl tar gzip coreutils desktop-file-utils xdg-utils aria2 \
+      || apt-get install -y ca-certificates curl tar gzip coreutils desktop-file-utils xdg-utils \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl tar python3 gzip coreutils-single coreutils desktop-file-utils xdg-utils aria2 \
-      || dnf install -y curl tar python3 gzip coreutils desktop-file-utils xdg-utils \
+    dnf install -y curl tar gzip coreutils-single coreutils desktop-file-utils xdg-utils aria2 \
+      || dnf install -y curl tar gzip coreutils desktop-file-utils xdg-utils \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   elif command -v pacman >/dev/null 2>&1; then
-    pacman -Sy --noconfirm --needed curl tar python gzip coreutils desktop-file-utils xdg-utils aria2 \
+    pacman -Sy --noconfirm --needed curl tar gzip coreutils desktop-file-utils xdg-utils aria2 \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   elif command -v zypper >/dev/null 2>&1; then
-    zypper --non-interactive install curl tar python3 gzip coreutils desktop-file-utils xdg-utils aria2 \
+    zypper --non-interactive install curl tar gzip coreutils desktop-file-utils xdg-utils aria2 \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache curl tar python3 gzip libstdc++ gcompat desktop-file-utils xdg-utils aria2 \
-      || apk add --no-cache curl tar python3 gzip libstdc++ gcompat desktop-file-utils xdg-utils \
+    apk add --no-cache curl tar gzip libstdc++ gcompat desktop-file-utils xdg-utils aria2 \
+      || apk add --no-cache curl tar gzip libstdc++ gcompat desktop-file-utils xdg-utils \
       || err "Dependency installation failed; fix the errors above or re-run with --no-deps"
   else
-    for c in curl tar python3 gzip sha256sum; do need "$c"; done
+    for c in curl tar awk gzip sha256sum; do need "$c"; done
   fi
 }
 
@@ -182,16 +181,17 @@ install_app() {
   fi
 
   download_app "$id" "$tmpdir" "$page_file"
-  local top_dir
-  top_dir=$(tar -tzf "$tmpdir/$archive" | sed -n '1{s#/.*##;p;q}')
-  [ "$top_dir" = "$top_expected" ] || err "Unexpected $label archive layout: $top_dir"
-  tar -xzf "$tmpdir/$archive" -C "$tmpdir"
-  [ -x "$tmpdir/$top_dir/$bin" ] || err "$label launcher not found inside tarball."
-
   # Clean any staging directory left over by an interrupted previous run.
   rm -rf "${root}.new"
-  mkdir -p "${root}.new/$install_sub"
-  cp -a "$tmpdir/$top_dir/." "${root}.new/$install_sub/"
+  mkdir -p "${root}.new"
+  local tar_cmd=(tar -xzf "$tmpdir/$archive" -C "${root}.new")
+  command -v pigz >/dev/null 2>&1 && tar_cmd=(tar -I pigz -xf "$tmpdir/$archive" -C "${root}.new")
+  spin_run "Extracting $label..." "${tar_cmd[@]}"
+  [ -d "${root}.new/$top_expected" ] || err "Unexpected $label archive layout (missing $top_expected)"
+  if [ "$top_expected" != "$install_sub" ]; then
+    mv "${root}.new/$top_expected" "${root}.new/$install_sub"
+  fi
+  [ -x "${root}.new/$install_sub/$bin" ] || err "$label launcher not found inside tarball."
   printf '%s\n' "$version" > "${root}.new/.antigravity-linux-version"
   printf '%s\n' "$url" > "${root}.new/.antigravity-linux-source-url"
   [ -f "$tmpdir/$archive.sha256" ] && \
@@ -243,7 +243,7 @@ SH
 
 print_downloads() {
   need curl
-  need python3
+  need awk
   local tmp_parent="${TMPDIR:-/tmp}"
   local tmpdir
   tmpdir=$(mktemp -d "$tmp_parent/$PROJECT_NAME.XXXXXX")
@@ -314,19 +314,14 @@ main() {
   local tmpdir
   tmpdir=$(mktemp -d "$tmp_parent/$PROJECT_NAME.XXXXXX")
   TMP_CLEANUP_DIR="$tmpdir"
+  log "Fetching latest versions from Google..."
   local page_file
   page_file=$(resolve_download_page "$tmpdir")
 
-  # Concurrent pre-download for selected products
-  local pids=()
   for id in "${PRODUCTS[@]}"; do
     if is_product_selected "$id"; then
-      download_app "$id" "$tmpdir" "$page_file" &
-      pids+=($!)
+      download_app "$id" "$tmpdir" "$page_file"
     fi
-  done
-  for pid in "${pids[@]}"; do
-    wait "$pid"
   done
 
   for id in "${PRODUCTS[@]}"; do

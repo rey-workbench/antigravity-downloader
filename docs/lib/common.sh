@@ -64,6 +64,25 @@ warn() { printf 'WARN: %s\n' "$*" >&2; }
 err()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || err "Required command not found: $1"; }
 
+spin_run() {
+  local msg="$1"; shift
+  if [ ! -t 1 ]; then
+    log "$msg"
+    "$@"
+    return
+  fi
+  "$@" &
+  local pid=$! i=0 rc=0 frames='|/-\'
+  while kill -0 "$pid" 2>/dev/null; do
+    printf '\r[%s] %s' "${frames:$((i % 4)):1}" "$msg"
+    i=$((i + 1))
+    sleep 0.15
+  done
+  wait "$pid" || rc=$?
+  printf '\r[%s] %s\n' "$([ "$rc" -eq 0 ] && echo "ok" || echo "fail")" "$msg"
+  return "$rc"
+}
+
 require_root_or_reexec() {
   if [ "$(id -u)" -eq 0 ]; then
     return 0
@@ -131,12 +150,15 @@ fast_download() {
     local dir filename
     dir="$(dirname "$dest")"
     filename="$(basename "$dest")"
-    aria2c -q --show-console-readout=false --summary-interval=0 \
-      -x 8 -s 8 -j 8 -k 1M --allow-overwrite=true --check-certificate=true \
+    aria2c --console-log-level=warn --summary-interval=0 \
+      -x 16 -s 16 -j 16 -k 1M --file-allocation=none --allow-overwrite=true --check-certificate=true \
       -d "$dir" -o "$filename" "$url" \
       || err "aria2c download failed: $url"
   else
-    curl -fsSL --retry 3 -o "$dest" "$url" \
+    local curl_flags="-fsSL"
+    [ -t 2 ] && curl_flags="-fL --progress-bar"
+    # shellcheck disable=SC2086
+    curl $curl_flags --retry 3 -o "$dest" "$url" \
       || err "Download failed: $url"
   fi
   if [ ! -s "$dest" ]; then
@@ -145,9 +167,6 @@ fast_download() {
   # A corrupted or tampered .tar.gz must not reach extraction (runs as root).
   if [ "$(head -c 2 "$dest" | od -An -tx1 | tr -d ' \n')" != "1f8b" ]; then
     err "Downloaded file is not a valid gzip archive: $url"
-  fi
-  if command -v gzip >/dev/null 2>&1; then
-    gzip -t "$dest" || err "Downloaded archive failed gzip integrity check: $url"
   fi
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$dest" | awk '{print $1}' > "${dest}.sha256"
@@ -175,71 +194,74 @@ resolve_download() {
   next_markers="$(product_meta "$id" next_markers)"
   patterns="$(product_meta "$id" patterns)"
 
-  python3 - "$page_file" "$AG_PLATFORM" "$label" "$markers" "$next_markers" "$patterns" <<'PY'
-import html, re, sys
-from pathlib import Path
-from urllib.parse import unquote
-
-page_path = Path(sys.argv[1])
-platform = sys.argv[2]
-label = sys.argv[3]
-raw_markers = sys.argv[4].split(',')
-raw_next_markers = sys.argv[5].split(',')
-filename_patterns = [p.strip() for p in sys.argv[6].split('|')]
-
-markers = [f'id="{m}"' for m in raw_markers] + [f"id='{m}'" for m in raw_markers]
-next_markers = [f'id="{m}"' for m in raw_next_markers] + [f"id='{m}'" for m in raw_next_markers]
-
-content = page_path.read_text(errors='replace')
-
-def version_from_url(url):
-    decoded = unquote(url)
-    for pattern in (r'/antigravity-hub/([^/]+)/', r'/stable/([^/]+)/', r'/(\d+\.\d+\.\d+(?:-[^/]+)?)/'):
-        m = re.search(pattern, decoded)
-        if m:
-            return m.group(1).split('-', 1)[0]
-    return 'unknown'
-
-norm_text = html.unescape(content).replace('\\/', '/')
-sections = []
-for m in markers:
-    start = norm_text.find(m)
-    if start != -1:
-        for nm in next_markers:
-            end = norm_text.find(nm, start)
-            if end != -1:
-                sections.append(norm_text[start:end])
-                break
-        else:
-            sections.append(norm_text[start:])
-        break
-sections.append(norm_text)
-
-url = None
-for section in sections:
-    for filename_re in filename_patterns:
-        pattern = r'https?://[^"\'\s<>)]*/' + re.escape(platform) + r'/' + filename_re
-        matches = re.findall(pattern, section)
-        if matches:
-            url = matches[-1]
+  local result url
+  result=$(AG_PATTERNS="$patterns" awk -v platform="$AG_PLATFORM" -v label="$label" \
+      -v markers="$markers" -v next_markers="$next_markers" '
+    { buf = buf $0 "\n" }
+    END {
+      gsub(/\\\//, "/", buf)
+      gsub(/&amp;/, "\\&", buf)
+      n = split(markers, m_arr, ",")
+      k = split(next_markers, nm_arr, ",")
+      p_n = split(ENVIRON["AG_PATTERNS"], p_arr, "|")
+      sec_n = 0
+      for (i = 1; i <= n; i++) {
+        for (q = 1; q <= 2; q++) {
+          qt = (q == 1 ? "\"" : "\x27")
+          s = index(buf, "id=" qt m_arr[i] qt)
+          if (s > 0) {
+            rest = substr(buf, s)
+            found_end = 0
+            for (j = 1; j <= k; j++) {
+              for (q2 = 1; q2 <= 2; q2++) {
+                qt2 = (q2 == 1 ? "\"" : "\x27")
+                e = index(rest, "id=" qt2 nm_arr[j] qt2)
+                if (e > 0) {
+                  sections[++sec_n] = substr(rest, 1, e - 1)
+                  found_end = 1
+                  break
+                }
+              }
+              if (found_end) break
+            }
+            if (!found_end) sections[++sec_n] = rest
             break
-    if url:
-        break
+          }
+        }
+        if (sec_n > 0) break
+      }
+      sections[++sec_n] = buf
 
-if not url:
-    sys.exit(f'Could not find official {label} tarball for {platform} on official Google download page')
-if not (
-    url.startswith((
-        'https://antigravity.google/',
-        'https://storage.googleapis.com/antigravity-public/',
-        'https://edgedl.me.gvt1.com/edgedl/release2/j0qc3/antigravity/',
-    ))
-    or re.match(r'^https://[^/]+\.antigravity\.google/', url)
-):
-    sys.exit(f'Refusing non-official {label} download URL: {url}')
-
-print(version_from_url(url), url)
-PY
+      url = ""
+      for (si = 1; si <= sec_n && url == ""; si++) {
+        sec = sections[si]
+        for (pi = 1; pi <= p_n && url == ""; pi++) {
+          re = "https?://[^\"\x27[:space:]<>)]*/" platform "/" p_arr[pi]
+          tmp = sec
+          while (match(tmp, re)) {
+            url = substr(tmp, RSTART, RLENGTH)
+            tmp = substr(tmp, RSTART + RLENGTH)
+          }
+        }
+      }
+      if (url == "") {
+        printf "Could not find official %s tarball for %s on official Google download page\n", label, platform > "/dev/stderr"
+        exit 1
+      }
+      ver = "unknown"
+      if (match(url, "/antigravity-hub/[^/]+/") || match(url, "/stable/[^/]+/") || match(url, "/[0-9]+\\.[0-9]+\\.[0-9]+(-[^/]+)?/")) {
+        v = substr(url, RSTART + 1, RLENGTH - 2)
+        sub(/^antigravity-hub\//, "", v)
+        sub(/^stable\//, "", v)
+        sub(/-.*/, "", v)
+        ver = v
+      }
+      print ver, url
+    }
+  ' "$page_file")
+  url="${result#* }"
+  is_official_url "$url" || err "Refusing non-official $label download URL: $url"
+  printf '%s\n' "$result"
 }
 
 show_status() {
@@ -285,24 +307,15 @@ uninstall_all() {
 
 asar_extract_icon_png() {
   local asar="$1" out="$2"
-  python3 - "$asar" "$out" <<'PY'
-import json, struct, sys
-from pathlib import Path
-asar = Path(sys.argv[1])
-out = Path(sys.argv[2])
-with asar.open('rb') as f:
-    f.read(4)
-    header_size = struct.unpack('<I', f.read(4))[0]
-    f.read(4)
-    json_size = struct.unpack('<I', f.read(4))[0]
-    header = json.loads(f.read(json_size).decode())
-icon = header.get('files', {}).get('icon.png')
-if not icon:
-    raise SystemExit('icon.png not found in app.asar')
-with asar.open('rb') as f:
-    f.seek(8 + header_size + int(icon['offset']))
-    out.write_bytes(f.read(int(icon['size'])))
-PY
+  local header_size json_size meta size offset
+  header_size=$(od -An -tu4 -j 4 -N 4 "$asar" | tr -d ' \n')
+  json_size=$(od -An -tu4 -j 12 -N 4 "$asar" | tr -d ' \n')
+  [ -n "$header_size" ] && [ -n "$json_size" ] || return 1
+  meta=$(tail -c +17 "$asar" | head -c "$json_size" | grep -oE '"icon\.png":[[:space:]]*\{[^}]+\}' | head -n1 || true)
+  size=$(printf '%s\n' "$meta" | sed -n 's/.*"size":[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+  offset=$(printf '%s\n' "$meta" | sed -n 's/.*"offset":[[:space:]]*"\([0-9][0-9]*\)".*/\1/p')
+  [ -n "$size" ] && [ -n "$offset" ] || return 1
+  tail -c +$((8 + header_size + offset + 1)) "$asar" | head -c "$size" > "$out"
 }
 
 install_app_icon() {
